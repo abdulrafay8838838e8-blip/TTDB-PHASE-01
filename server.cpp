@@ -555,10 +555,68 @@ bool executeProgram(const char* resolveBinPath, int64_t mainOffset, Timeline& ti
 }
 
 // PASS 0x3: SERIALIZE TIMELINE
+void writeHeader(FILE* f, const TTDBHeader& h)
+{
+    fwrite(h.magic, 1, 4, f);
+    fwrite(&h.version, sizeof(int32_t), 1, f);
+    fwrite(&h.stepCount, sizeof(int32_t), 1, f);
+    fwrite(&h.indexOffset, sizeof(int64_t), 1, f);
+}
+void writeInt(FILE* f, int32_t v)
+{
+    fwrite(&v, sizeof(int32_t), 1, f);
+}
+// std::string cannot be fwritten as a struct, so write its length and then its bytes
+void writeString(FILE* f, const string& s)
+{
+    writeInt(f, (int32_t)s.size());
+    fwrite(s.data(), 1, s.size(), f);
+}
+void writeVariables(FILE* f, const Variable vars[], int32_t count)
+{
+    writeInt(f, count);
+    for (int32_t i = 0; i < count; i++)
+    {
+        writeString(f, vars[i].name);
+        writeInt(f, vars[i].value);
+    }
+}
+// only the frames and variables in use are written, which keeps the file small
+void writeSnapshot(FILE* f, const Snapshot& s)
+{
+    writeInt(f, s.stackDepth);
+    for (int32_t i = 0; i < s.stackDepth; i++)
+    {
+        const Frame& frame = s.callStack[i];
+        writeString(f, frame.func_name);
+        writeVariables(f, frame.argv, frame.argc);
+        writeInt(f, frame.returnLine);
+        writeVariables(f, frame.locals, frame.localCount);
+    }
+}
 bool writeTdbg(Timeline& timeline, const char* tdbgPath)
 {
-    (void)timeline; (void)tdbgPath;
-    return false;
+    FILE* f = fopen(tdbgPath, "wb");
+    if (!f)
+        return false;
+    TTDBHeader h{ { 'T', 'T', 'D', 'B' }, 1, timeline.getStepCount(), 0 };
+    writeHeader(f, h); // placeholder, rewritten once indexOffset is known
+
+    int64_t* index = new int64_t[h.stepCount];
+    int32_t step = 0;
+    for (TimelineNode* n = timeline.begin(); n != nullptr; n = n->next)
+    {
+        index[step++] = (int64_t)ftell(f);
+        writeSnapshot(f, *n->data);
+    }
+    h.indexOffset = (int64_t)ftell(f);
+    fwrite(index, sizeof(int64_t), h.stepCount, f);
+    delete[] index;
+
+    fseek(f, 0, SEEK_SET);
+    writeHeader(f, h);
+    bool ok = !ferror(f);
+    return fclose(f) == 0 && ok;
 }
 
 // runs all passes on source.bin and produces session.tdbg
