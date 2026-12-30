@@ -1,37 +1,27 @@
-
-// ======================= TIME-TRAVEL DEBUGGER - SERVER TEMPLATE =======================
-
+// ======================= TIME-TRAVEL DEBUGGER - SERVER =======================
 // Pipeline this file implements, top to bottom:
-//   0. Receive  -- stream the client's .trace bytes straight to source.bin on disk
-//   1. Pass 0X0   -- validity check (FUNC/FUNC_END matching)
-//   2. Pass 0X1   -- resolve(): copy EVERY source line into resolve.bin as [offset][size][string], then patch CALL targets.
-//   3. Pass 0X2   -- execute resolve.bin: tokenize ONE line at a time, update the call stack, take a snapshot -> Timeline
-//   4. Pass 0X3   -- serialize Timeline -> session.tdbg(header + snapshot records + dense index)
+//   0. Receive  -- stream the client's bytes straight to source.bin on disk
+//   1. Pass 0X0 -- validity check (FUNC/FUNC_END matching)
+//   2. Pass 0X1 -- resolve(): copy every source line into resolve.bin as [offset][size][string], then patch CALL targets
+//   3. Pass 0X2 -- execute resolve.bin one line at a time, take a snapshot -> Timeline
+//   4. Pass 0X3 -- serialize Timeline -> session.tdbg (header + snapshot records + dense index)
 
-
-#include <iostream>
-#include <string>
-#include <cstdint>
 #include <fstream>
-//#include <unistd.h>
-//#include <sys/socket.h>
-#include <cstdint>
-#include <cstdio>
+#include <cctype>
+#include <cstdlib>
+#include <stdexcept>
+#include "helper.h"
 using namespace std;
 
-// ---- Constants ----
-const int32_t MAX_VARS_PER_FRAME = 16;
-const int32_t MAX_STACK_DEPTH = 64;
-const int32_t MAX_FUNCS = 128;
 const int32_t MAX_TOKENS = MAX_VARS_PER_FRAME + 2; // kW + func_name + upto 16 params/args
 const int32_t MAX_PATCHES = MAX_FUNCS * 4;
-const uint64_t MAX_SOURCE_BYTES = 15ULL * 1024 * 1024; // sanity cap on the declared file length
-const int32_t IO_BUFFER_SIZE = 64 * 1024;                  // fixed buffer for streaming to/from disk
-const int32_t SOCKET_TIMEOUT_SEC = 5;                      // TODO: apply as SO_RCVTIMEO so a deadclient can't hang the server forever
+const uint64_t MAX_SOURCE_BYTES = 15ULL * 1024 * 1024;
+const int32_t SOCKET_TIMEOUT_SEC = 5;
+const int32_t MAX_STEPS = 2000; // every snapshot is large, so cap how many we keep in memory
 
-// ---- Custom data structures
+// ---- Custom data structures ----
 
-// Stack: back the live Call Stack during execution
+// Stack: backs the live Call Stack during execution
 template <typename T>
 class Stack
 {
@@ -44,52 +34,46 @@ class Stack
     int32_t count;
 
 public:
-    // Implement these functions:
     Stack()
-    { // initialize the stack
+    {
         top = nullptr;
         count = 0;
-
     }
+    ~Stack()
+    {
+        while (top != nullptr)
+        {
+            Node* n = top;
+            top = n->next;
+            delete n;
+        }
+    }
+    Stack(const Stack&) = delete;
+    Stack& operator=(const Stack&) = delete;
+
     void push(const T& val)
     {
-
-        // pushes the value on the stack if max limit is not reached yet.
         if (count >= MAX_STACK_DEPTH)
-        {
-            return;
-        }
-        else
-            Node* cr7 = new Node{ val, top };
-            top = cr7;
-            count++;
-
+            throw runtime_error("stack overflow");
+        top = new Node{ val, top };
+        count++;
     }
     T pop()
     {
-        // pop the top value on the stack
         if (isEmpty())
-            cout << "oops";
-        else
-        {
-            Node* cr7 = top;
-            T value = cr7->data;
-            top = cr7->next;
-            delete cr7;
-            count--;
-            return value;
-        }
-            
+            throw runtime_error("pop on empty stack");
+        Node* n = top;
+        T value = n->data;
+        top = n->next;
+        delete n;
+        count--;
+        return value;
     }
     T& peek()
     {
-        // returns the top value on the stack
         if (isEmpty())
-        {
-            cout << "oops";
-        }
-        else
-            return top->data;
+            throw runtime_error("peek on empty stack");
+        return top->data;
     }
     bool isEmpty()
     {
@@ -99,10 +83,9 @@ public:
     {
         return count;
     }
+    // copies every frame, top to bottom, into out[] and returns how many were written
     int32_t snapshot_into(T out[], int32_t maxLen)
     {
-        // copies every frame, top to bottom in the array given as a parameter
-        // this is what buildSnapshot() call, returns count written
         int32_t written = 0;
         Node* cur = top;
         while (cur != nullptr && written < maxLen)
@@ -112,13 +95,10 @@ public:
             cur = cur->next;
         }
         return written;
-
     }
 };
 
-
 // Timeline : doubly linked list of Snapshots
-struct Snapshot; // fwd declaration;
 struct TimelineNode
 {
     Snapshot* data;
@@ -131,31 +111,33 @@ class Timeline
     int32_t stepCount;
 
 public:
-    // Implement these functions
     Timeline()
     {
         head = tail = nullptr;
         stepCount = 0;
     }
+    ~Timeline()
+    {
+        while (head != nullptr)
+        {
+            TimelineNode* n = head;
+            head = n->next;
+            delete n->data;
+            delete n;
+        }
+    }
+    Timeline(const Timeline&) = delete;
+    Timeline& operator=(const Timeline&) = delete;
+
     void record(Snapshot* s)
     {
-        // add record in the timeline
-        TimelineNode* n = new TimelineNode;
-        n->data = s;
-        n->next = nullptr;
-        n->prev = tail;
+        TimelineNode* n = new TimelineNode{ s, nullptr, tail };
         if (tail != nullptr)
-        {
             tail->next = n;
-        }
         else
-        {
             head = n;
-        }
         tail = n;
         stepCount++;
-
-
     }
     TimelineNode* begin()
     {
@@ -167,55 +149,6 @@ public:
     }
 };
 
-// Core structs
-struct Variable
-{
-    string name;
-    int32_t value;
-};
-struct Frame
-{
-    string func_name;
-    int32_t argc;
-    Variable argv[MAX_VARS_PER_FRAME];
-    int32_t returnLine;
-    Variable locals[MAX_VARS_PER_FRAME];
-    int32_t localCount;
-};
-struct Snapshot
-{
-    Frame callStack[MAX_STACK_DEPTH];
-    int32_t stackDepth;
-};
-struct TTDBHeader
-{
-    char magic[4]; // "TTDB"
-    int32_t version;
-    int32_t stepCount;
-    int64_t indexOffset;
-};
-void writeHeader(FILE* f, const TTDBHeader& h)
-{
-    fwrite(h.magic, 1, 4, f);
-    fwrite(&h.version, sizeof(int32_t), 1, f);
-
-    // placeholder for other two data members
-}
-
-// resolve.bin - bookkeeping
-struct FuncEntry
-{
-    string funcName;
-    int64_t byteOffsetInResolveBin; // where this function's FUNC header record sits
-};
-struct PendingPatch
-{
-    int64_t byteOffsetOfOffsetField; // where in resolve.bin to seek back and overwrite
-    string targetFuncName;
-};
-
-
-
 // PASS 0x0: READING source.bin + VALIDITY CHECK
 bool readSourceLine(ifstream& in, string& out)
 {
@@ -224,14 +157,12 @@ bool readSourceLine(ifstream& in, string& out)
     while (getline(in, line))
     {
         if (!line.empty() && line.back() == '\r')
-        {
             line.pop_back();
-        }
-            
+
         bool blank = true;
         for (size_t i = 0; i < line.size(); i++)
         {
-            if (!isspace(line[i]))
+            if (!isspace((unsigned char)line[i]))
             {
                 blank = false;
                 break;
@@ -245,51 +176,36 @@ bool readSourceLine(ifstream& in, string& out)
     }
     return false;
 }
+// returns the n-th word of a line (0 = first), or "" if there is none
+string wordAt(const string& line, int n)
+{
+    size_t i = 0, len = line.size();
+    for (int w = 0;; w++)
+    {
+        while (i < len && isspace((unsigned char)line[i]))
+            i++;
+        size_t start = i;
+        while (i < len && !isspace((unsigned char)line[i]))
+            i++;
+        if (w == n || start == len)
+            return line.substr(start, i - start);
+    }
+}
 string firstWord(const string& line)
 {
-    // returns first word from the input string
-    size_t i = 0, n = line.size();
-    while (i < n && isspace(line[i]))
-    {
-        i++;
-    }
-    size_t start = i;
-    while (i < n && !isspace(line[i]))
-    {
-        i++;
-    }
-    return line.substr(start, i - start);
+    return wordAt(line, 0);
 }
 string secondWord(const string& line)
 {
-    // returns the second word
-    size_t i = 0, n = line.size();
-    while (i < n && isspace(line[i]))
-    {
-        i++;
-    }
-    while (i < n && !isspace(line[i]))
-    {
-        i++;
-    }
-    while (i < n && isspace(line[i])) 
-    {
-        i++;
-    }
-    size_t start = i;
-    while (i < n && !isspace(line[i]))
-    {
-        i++;
-    }
-    return line.substr(start, i - start);
+    return wordAt(line, 1);
 }
-bool validateProgram(const char* sourcePath)
+bool validateProgram(const char* sourcePath, string& err)
 {
-    // for each func defined there should be exactly one func_end and no nested funcs allowed - 
+    // every func has exactly one func_end and nested funcs are not allowed
     ifstream in(sourcePath);
     if (!in.is_open())
     {
-        cerr << "cannot open " << sourcePath << endl;
+        err = string("cannot open ") + sourcePath;
         return false;
     }
     bool inFunc = false;
@@ -301,35 +217,25 @@ bool validateProgram(const char* sourcePath)
         if (keyWord == "func")
         {
             if (inFunc)
-            {
-                cerr << "nested func -> " << line << endl;
-                return false;
-            }
-            if (secondWord(line).empty())
-            {
-                cerr << "func without a name" << endl;
-                return false;
-            }
-            if (++funcCount > MAX_FUNCS)
-            {
-                cerr << "more than " << MAX_FUNCS << " functions" << endl;
-                return false;
-            }
+                err = "nested func -> " + line;
+            else if (secondWord(line).empty())
+                err = "func without a name";
+            else if (++funcCount > MAX_FUNCS)
+                err = "too many functions";
             inFunc = true;
         }
         else if (keyWord == "func_end")
         {
             if (!inFunc)
-            {
-                cerr << "func_end without matching func" << endl;
-                return false;
-            }
+                err = "func_end without matching func";
             inFunc = false;
         }
+        if (!err.empty())
+            return false;
     }
     if (inFunc)
     {
-        cerr << "func is missing its func_end" << endl;
+        err = "func is missing its func_end";
         return false;
     }
     return true;
@@ -338,32 +244,25 @@ bool validateProgram(const char* sourcePath)
 // PASS 0x1: RESOLVE() -> resolve.bin
 int64_t writeResolveRecord(FILE* f, int64_t offsetField, const string& text)
 {
-    // writes one [offset(8B)][size(4B)][string] record at the current file position
-    // returns this record's own starting byte position
+    // writes one [offset(8B)][size(4B)][string] record, returns where the record starts
     int64_t position = (int64_t)ftell(f);
     int32_t size = (int32_t)text.size();
     fwrite(&offsetField, sizeof(int64_t), 1, f);
     fwrite(&size, sizeof(int32_t), 1, f);
     if (size > 0)
-    {
         fwrite(text.data(), 1, (size_t)size, f);
-    }
     return position;
 }
 int64_t readResolveRecord(FILE* f, string& outText)
 {
-    // reads one record at the current position and advances past it, returns the offset field - the raw line text comes back untouched in outText.
+    // reads one record and advances past it, returns the offset field (-1 on end/error)
     outText.clear();
     int64_t offsetField;
     int32_t size;
     if (fread(&offsetField, sizeof(int64_t), 1, f) != 1)
-    {
         return -1;
-    }
     if (fread(&size, sizeof(int32_t), 1, f) != 1 || size < 0)
-    {
         return -1;
-    }
     if (size > 0)
     {
         outText.resize((size_t)size);
@@ -375,23 +274,74 @@ int64_t readResolveRecord(FILE* f, string& outText)
     }
     return offsetField;
 }
-int64_t resolveProgram(const char* sourcePath, const char* resolveBinPath)
+int32_t findFunc(const FuncEntry funcs[], int32_t count, const string& name)
 {
+    for (int32_t i = 0; i < count; i++)
+        if (funcs[i].funcName == name)
+            return i;
+    return -1;
+}
+// Returns the byte offset of main's FUNC record, or -1 with err filled in.
+// Each record's offset field holds its own position, except CALL records,
+// which are patched to hold the position of the function being called.
+int64_t resolveProgram(const char* sourcePath, const char* resolveBinPath, string& err)
+{
+    ifstream in(sourcePath);
+    FILE* out = fopen(resolveBinPath, "wb");
+    if (!in.is_open() || !out)
+    {
+        if (out)
+            fclose(out);
+        err = "cannot open files for resolving";
+        return -1;
+    }
+
     FuncEntry funcArray[MAX_FUNCS];
     int32_t funcCount = 0;
     PendingPatch patches[MAX_PATCHES];
     int32_t patchCount = 0;
-    // Every source line becomes one record holding the raw line, as-is.
-    // resolve() only PEEKS at the leading word(s) -- enough to spot FUNC
-    // (remember its position) and CALL (remember which function it needs
-    // and where its offset field sits).
-    // Once the whole file is written, every CALL's offset field is patched
-    // with its target's position. Patching happens after the full write
-    // Returns the byte offset of main's FUNC header record.
-    // if there is no main return the error 
 
+    string line;
+    while (err.empty() && readSourceLine(in, line))
+    {
+        int64_t position = (int64_t)ftell(out);
+        string keyWord = firstWord(line);
+        if (keyWord == "func")
+        {
+            if (findFunc(funcArray, funcCount, secondWord(line)) != -1)
+                err = "function defined twice: " + secondWord(line);
+            else if (funcCount >= MAX_FUNCS)
+                err = "too many functions";
+            else
+                funcArray[funcCount++] = { secondWord(line), position };
+        }
+        else if (keyWord == "call")
+        {
+            if (patchCount >= MAX_PATCHES)
+                err = "too many call instructions";
+            else
+                patches[patchCount++] = { position, secondWord(line) }; // offset field is first in the record
+        }
+        writeResolveRecord(out, position, line);
+    }
 
+    for (int32_t i = 0; err.empty() && i < patchCount; i++)
+    {
+        int32_t target = findFunc(funcArray, funcCount, patches[i].targetFuncName);
+        if (target == -1)
+        {
+            err = "call to undefined function: " + patches[i].targetFuncName;
+            break;
+        }
+        fseek(out, (long)patches[i].byteOffsetOfOffsetField, SEEK_SET);
+        fwrite(&funcArray[target].byteOffsetInResolveBin, sizeof(int64_t), 1, out);
+    }
+    fclose(out);
 
+    int32_t mainIndex = findFunc(funcArray, funcCount, "main");
+    if (err.empty() && mainIndex == -1)
+        err = "no main function";
+    return err.empty() ? funcArray[mainIndex].byteOffsetInResolveBin : -1;
 }
 
 // PASS 0x2: EXECUTION (tokenization happens here)
@@ -406,53 +356,48 @@ struct Token
     TokenType type;
     string text;
 };
-int32_t tokenizeLine(const string& line, Token tokens[], int32_t maxTokens)
+bool executeProgram(const char* resolveBinPath, int64_t mainOffset, Timeline& timeline, string& err)
 {
-    // first word is always a instruction keyword
-    // instruction set = [func, func_end, call, set, add, sub, mul and div]
-    // next word is identifier like name of a function, variable name
-    // after identifier all are the params/arg, space separated
-
-}
-Snapshot* buildSnapshot(Stack<Frame>& callStack)
-{
-    // build the snapshot based on the callStack given
-}
-void executeProgram(const char* resolveBinPath, int64_t mainOffset, Timeline& timeline)
-{
-    // initialize the call stack
-    // make the main frame
-    // push main frame on the call stack
-
-    // implementation:
-    // execute line by line, and according to the keyword perform action
+    (void)resolveBinPath; (void)mainOffset; (void)timeline;
+    err = "execution not implemented yet";
+    return false;
 }
 
 // PASS 0x3: SERIALIZE TIMELINE
-void writeTdbg(Timeline& timeline, const char* tdbgPath)
+bool writeTdbg(Timeline& timeline, const char* tdbgPath)
 {
-    // placeholder for header
-    // index array of the size of stepcount from the timeline
-    // placing each snapshot in the file while maintaining the index(starting point of each nth snapshot)
-    // after timeline add the index array i the file
-    // update the header
+    (void)timeline; (void)tdbgPath;
+    return false;
 }
-// main section
-int32_t main()
-{
 
-    if (!validateProgram("source.bin"))
+// runs all passes on source.bin and produces session.tdbg
+bool buildDebugFile(string& err)
+{
+    if (!validateProgram("source.bin", err))
+        return false;
+    int64_t mainOffset = resolveProgram("source.bin", "resolve.bin", err);
+    if (mainOffset < 0)
+        return false;
+    Timeline timeline;
+    if (!executeProgram("resolve.bin", mainOffset, timeline, err))
+        return false;
+    if (!writeTdbg(timeline, "session.tdbg"))
     {
-        // send an error response instead of a .tdbg file
+        err = "could not write session.tdbg";
+        return false;
+    }
+    return true;
+}
+
+int main(int argc, char* argv[])
+{
+    (void)argc; (void)argv;
+    string err;
+    if (!buildDebugFile(err))
+    {
+        cerr << err << endl;
         return 1;
     }
-
-    int64_t mainOffset = resolveProgram("source.bin", "resolve.bin");
-
-    Timeline timeline;
-    executeProgram("resolve.bin", mainOffset, timeline);
-
-    writeTdbg(timeline, "session.tdbg");
-
+    cout << "session.tdbg written" << endl;
     return 0;
 }

@@ -1,0 +1,10 @@
+server
+load_balancer
+client
+*.o
+*.tdbg
+*.tmp
+source.bin
+resolve.bin
+.vs/
+x64/
