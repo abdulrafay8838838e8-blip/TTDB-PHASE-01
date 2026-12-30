@@ -356,11 +356,202 @@ struct Token
     TokenType type;
     string text;
 };
+// the caller's argument names, kept so changed parameters can be copied back
+struct CallInfo
+{
+    string args[MAX_VARS_PER_FRAME];
+};
+
+// splits a line into keyword, identifier and params; returns the count, or -1 if too many
+int32_t tokenizeLine(const string& line, Token tokens[], int32_t maxTokens)
+{
+    int32_t n = 0;
+    for (;;)
+    {
+        string word = wordAt(line, n);
+        if (word.empty())
+            return n;
+        if (n >= maxTokens)
+            return -1;
+        tokens[n].type = n == 0 ? KEYWORD : n == 1 ? IDENTIFIER : PARAM;
+        tokens[n].text = word;
+        n++;
+    }
+}
+Snapshot* buildSnapshot(Stack<Frame>& callStack)
+{
+    Snapshot* s = new Snapshot();
+    s->stackDepth = callStack.snapshot_into(s->callStack, MAX_STACK_DEPTH);
+    return s;
+}
+// looks for a variable in a frame: parameters first, then locals
+Variable* findVariable(Frame& frame, const string& name)
+{
+    for (int32_t i = 0; i < frame.argc; i++)
+        if (frame.argv[i].name == name)
+            return &frame.argv[i];
+    for (int32_t i = 0; i < frame.localCount; i++)
+        if (frame.locals[i].name == name)
+            return &frame.locals[i];
+    return nullptr;
+}
+int32_t toInt(long long v)
+{
+    if (v < INT32_MIN || v > INT32_MAX)
+        throw runtime_error("integer overflow");
+    return (int32_t)v;
+}
+// an operand is either a number or the name of a variable
+int32_t valueOf(Frame& frame, const string& text)
+{
+    char* end = nullptr;
+    long long number = strtoll(text.c_str(), &end, 10);
+    if (end != text.c_str() && *end == '\0')
+        return toInt(number);
+    Variable* v = findVariable(frame, text);
+    if (!v)
+        throw runtime_error("undefined variable: " + text);
+    return v->value;
+}
+void setVariable(Frame& frame, const string& name, int32_t value)
+{
+    Variable* v = findVariable(frame, name);
+    if (v)
+    {
+        v->value = value;
+        return;
+    }
+    if (frame.localCount >= MAX_VARS_PER_FRAME)
+        throw runtime_error("too many local variables in " + frame.func_name);
+    frame.locals[frame.localCount++] = { name, value };
+}
+// reads the FUNC header record of main or a callee and builds its (empty-valued) frame
+Frame readFuncHeader(FILE* f, int64_t offset)
+{
+    string line;
+    Token tokens[MAX_TOKENS];
+    fseek(f, (long)offset, SEEK_SET);
+    readResolveRecord(f, line);
+    int32_t n = tokenizeLine(line, tokens, MAX_TOKENS);
+    if (n < 2)
+        throw runtime_error("bad function header: " + line);
+    Frame frame;
+    frame.func_name = tokens[1].text;
+    frame.argc = n - 2;
+    for (int32_t i = 0; i < frame.argc; i++)
+        frame.argv[i].name = tokens[i + 2].text;
+    return frame;
+}
+void runLines(FILE* f, int64_t mainOffset, Timeline& timeline)
+{
+    Stack<Frame> callStack;
+    Stack<CallInfo> calls;
+    callStack.push(readFuncHeader(f, mainOffset));
+    if (callStack.peek().argc != 0)
+        throw runtime_error("main cannot take parameters");
+
+    string line;
+    Token tokens[MAX_TOKENS];
+    for (;;)
+    {
+        int64_t offset = readResolveRecord(f, line);
+        if (offset < 0)
+            throw runtime_error("unexpected end of resolve.bin");
+        int32_t n = tokenizeLine(line, tokens, MAX_TOKENS);
+        if (n < 1)
+            throw runtime_error("too many words: " + line);
+        const string& op = tokens[0].text;
+        bool finished = false;
+
+        if (op == "set" || op == "add" || op == "sub" || op == "mul" || op == "div")
+        {
+            if (n != 3)
+                throw runtime_error("expected 2 operands: " + line);
+            Frame& frame = callStack.peek();
+            const string& name = tokens[1].text;
+            int32_t value = valueOf(frame, tokens[2].text);
+            if (op != "set")
+            {
+                long long left = valueOf(frame, name);
+                if (op == "add")
+                    value = toInt(left + value);
+                else if (op == "sub")
+                    value = toInt(left - value);
+                else if (op == "mul")
+                    value = toInt(left * value);
+                else if (value == 0)
+                    throw runtime_error("division by zero: " + line);
+                else
+                    value = toInt(left / value);
+            }
+            setVariable(frame, name, value);
+        }
+        else if (op == "call")
+        {
+            if (callStack.depth() >= MAX_STACK_DEPTH)
+                throw runtime_error("stack overflow (recursion too deep)");
+            long resume = ftell(f);
+            Frame callee = readFuncHeader(f, offset);
+            if (n - 2 != callee.argc)
+                throw runtime_error("wrong number of arguments: " + line);
+            CallInfo info;
+            for (int32_t i = 0; i < callee.argc; i++)
+            {
+                callee.argv[i].value = valueOf(callStack.peek(), tokens[i + 2].text);
+                info.args[i] = tokens[i + 2].text;
+            }
+            callee.returnLine = (int32_t)resume;
+            calls.push(info);
+            callStack.push(callee);
+            fseek(f, (long)offset, SEEK_SET);
+            readResolveRecord(f, line); // skip the header, continue with the body
+        }
+        else if (op == "func_end")
+        {
+            if (callStack.depth() == 1)
+                finished = true; // end of main
+            else
+            {
+                Frame done = callStack.pop();
+                CallInfo info = calls.pop();
+                Frame& caller = callStack.peek();
+                for (int32_t i = 0; i < done.argc; i++)
+                {
+                    Variable* v = findVariable(caller, info.args[i]);
+                    if (v)
+                        v->value = done.argv[i].value; // literal arguments have nothing to update
+                }
+                fseek(f, done.returnLine, SEEK_SET);
+            }
+        }
+        else
+            throw runtime_error("unknown instruction: " + line);
+
+        if (timeline.getStepCount() >= MAX_STEPS)
+            throw runtime_error("program is too long to record");
+        timeline.record(buildSnapshot(callStack));
+        if (finished)
+            return;
+    }
+}
 bool executeProgram(const char* resolveBinPath, int64_t mainOffset, Timeline& timeline, string& err)
 {
-    (void)resolveBinPath; (void)mainOffset; (void)timeline;
-    err = "execution not implemented yet";
-    return false;
+    FILE* f = fopen(resolveBinPath, "rb");
+    if (!f)
+    {
+        err = "cannot open resolve.bin";
+        return false;
+    }
+    try
+    {
+        runLines(f, mainOffset, timeline);
+    }
+    catch (const runtime_error& e)
+    {
+        err = e.what();
+    }
+    fclose(f);
+    return err.empty();
 }
 
 // PASS 0x3: SERIALIZE TIMELINE

@@ -3,7 +3,7 @@
 ## Progress
 
 - [x] Validation and resolve pass (0x0, 0x1); Stack and Timeline fixes; shared helper.h
-- [ ] Execution pass (0x2): tokenizer, call stack, snapshots
+- [x] Execution pass (0x2): tokenizer, call stack, snapshots
 - [ ] Serialization (0x3) to session.tdbg; CRC-32 and socket helpers
 - [ ] Server networking: receive source, reply with .tdbg or error
 - [ ] Load balancer: queue, accept thread, server wake-up
