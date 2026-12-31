@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <stdexcept>
+#include <netinet/in.h>
 #include "helper.h"
 using namespace std;
 
@@ -638,15 +639,80 @@ bool buildDebugFile(string& err)
     return true;
 }
 
+// STAGE 0: RECEIVE  [status 0][source][crc]
+bool receiveSource(int sock, const char* sourcePath, string& err)
+{
+    FILE* f = fopen(sourcePath, "wb");
+    if (!f)
+    {
+        err = "server cannot create source.bin";
+        return false;
+    }
+    TrailerChecker checker;
+    bool first = true;
+    uint64_t total = 0;
+    auto sink = [&](const char* data, size_t n)
+    {
+        if (first) // drop the status byte
+        {
+            first = false;
+            data++;
+            n--;
+        }
+        total += n;
+        if (total <= MAX_SOURCE_BYTES) // keep draining, but stop writing
+            fwrite(data, 1, n, f);
+        return true;
+    };
+    char buf[IO_BUFFER_SIZE];
+    ssize_t got;
+    while ((got = recv(sock, buf, sizeof(buf), 0)) > 0)
+        checker.feed(buf, (size_t)got, sink);
+    fclose(f);
+
+    if (got < 0)
+        err = "upload timed out or failed";
+    else if (!checker.verify())
+        err = "upload checksum mismatch";
+    else if (total > MAX_SOURCE_BYTES)
+        err = "source file is too large";
+    return err.empty();
+}
+void serveClient(int sock)
+{
+    setRecvTimeout(sock, SOCKET_TIMEOUT_SEC);
+    string err;
+    if (receiveSource(sock, "source.bin", err) && buildDebugFile(err))
+        sendFile(sock, "session.tdbg");
+    else
+        sendError(sock, err);
+}
+
 int main(int argc, char* argv[])
 {
-    (void)argc; (void)argv;
-    string err;
-    if (!buildDebugFile(err))
+    if (argc != 2)
     {
-        cerr << err << endl;
+        cerr << "usage: ./server <port>" << endl;
         return 1;
     }
-    cout << "session.tdbg written" << endl;
-    return 0;
+    int listenSock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int yes = 1;
+    setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons((uint16_t)atoi(argv[1]));
+    if (bind(listenSock, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(listenSock, 16) != 0)
+    {
+        perror("server");
+        return 1;
+    }
+    while (true)
+    {
+        int client = accept4(listenSock, nullptr, nullptr, SOCK_CLOEXEC);
+        if (client < 0)
+            continue;
+        serveClient(client);
+        close(client);
+    }
 }
