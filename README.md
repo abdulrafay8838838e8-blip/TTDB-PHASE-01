@@ -7,7 +7,7 @@
 - [x] Serialization (0x3) to session.tdbg; CRC-32 and socket helpers
 - [x] Server networking: receive source, reply with .tdbg or error
 - [x] Load balancer: queue, accept thread, server wake-up
-- [ ] Load balancer relay and dispatcher; client upload and download
+- [x] Load balancer relay and dispatcher; client upload and download
 - [ ] Client: .tdbg reader, commands, printing
 
 ## Build (Linux or WSL)
@@ -15,4 +15,5 @@
 ```
 g++ -std=c++17 -Wall server.cpp -o server
 g++ -std=c++17 -Wall -pthread load_balancer.cpp -o load_balancer
+g++ -std=c++17 -Wall client.cpp -o client
 ```

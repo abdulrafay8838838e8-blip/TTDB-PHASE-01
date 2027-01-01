@@ -137,6 +137,45 @@ int connectToServerWithWakeup()
     return -1;
 }
 
+// PART 2: PASSING THE SOURCE AND THE REPLY
+// Forwards one message. The checksum is passed on only if it is correct,
+// so the next receiver rejects a corrupted message.
+bool relayStream(int from, int to)
+{
+    TrailerChecker checker;
+    auto forward = [to](const char* data, size_t n) { return sendAll(to, data, n); };
+    char buf[IO_BUFFER_SIZE];
+    ssize_t got;
+    while ((got = recv(from, buf, sizeof(buf), 0)) > 0)
+        if (!checker.feed(buf, (size_t)got, forward))
+            return false;
+    if (got < 0 || !checker.verify())
+        return false;
+    return sendAll(to, checker.tail, 4);
+}
+void relayOneClient(ClientInfo& c)
+{
+    int serverSock = connectToServerWithWakeup();
+    if (serverSock < 0)
+    {
+        sendError(c.sock, "backend server failed to start");
+        close(c.sock);
+        return;
+    }
+    setRecvTimeout(c.sock, 5);
+    setRecvTimeout(serverSock, 25);
+    if (!relayStream(c.sock, serverSock))
+        sendError(c.sock, "upload checksum mismatch");
+    else
+    {
+        shutdown(serverSock, SHUT_WR); // tells the server the source is complete
+        if (!relayStream(serverSock, c.sock))
+            cerr << "bad reply from server for " << c.address << ":" << c.port << endl;
+    }
+    close(serverSock);
+    close(c.sock);
+}
+
 // PART 3: THE TWO THREADS
 void refuseClient(int sock, const string& message)
 {
@@ -172,6 +211,28 @@ void acceptLoop(int listenSock)
             refuseClient(sock, "server busy, try again later");
     }
 }
+void dispatcherLoop()
+{
+    while (flag)
+    {
+        ClientInfo c{};
+        bool found = false;
+        {
+            lock_guard<mutex> lock(queueMutex);
+            if (!pendingClients.isEmpty())
+            {
+                c = pendingClients.dequeue();
+                found = true;
+            }
+        }
+        if (!found)
+            this_thread::sleep_for(chrono::milliseconds(20));
+        else if (time(nullptr) - c.arrivedAt > CLIENT_WAIT_LIMIT_SEC)
+            close(c.sock); // the client has already given up
+        else
+            relayOneClient(c);
+    }
+}
 void handler(int sg)
 {
     (void)sg;
@@ -179,7 +240,18 @@ void handler(int sg)
 }
 int main(int argc, char* argv[])
 {
-    (void)argc; (void)argv;
-    cout << "relay not implemented yet" << endl;
+    if (argc != 3)
+    {
+        cerr << "usage: ./load_balancer <server_ip> <server_port>" << endl;
+        return 1;
+    }
+    serverHost = argv[1];
+    serverPort = atoi(argv[2]);
+    signal(SIGINT, handler);
+    int listenSock = createListenSocket(lbPort);
+    cout << "load balancer on port " << lbPort << endl;
+    thread(acceptLoop, listenSock).detach();
+    dispatcherLoop();
+    close(listenSock);
     return 0;
 }
