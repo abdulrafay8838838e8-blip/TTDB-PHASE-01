@@ -6,7 +6,7 @@
 - [x] Execution pass (0x2): tokenizer, call stack, snapshots
 - [x] Serialization (0x3) to session.tdbg; CRC-32 and socket helpers
 - [x] Server networking: receive source, reply with .tdbg or error
-- [ ] Load balancer: queue, accept thread, server wake-up
+- [x] Load balancer: queue, accept thread, server wake-up
 - [ ] Load balancer relay and dispatcher; client upload and download
 - [ ] Client: .tdbg reader, commands, printing
 
@@ -14,4 +14,5 @@
 
 ```
 g++ -std=c++17 -Wall server.cpp -o server
+g++ -std=c++17 -Wall -pthread load_balancer.cpp -o load_balancer
 ```
